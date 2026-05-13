@@ -11,7 +11,7 @@ from typing import Any
 
 DEFAULT_DEB_DIR = Path("~/code/vita-robot/build/deb").expanduser()
 SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
-REMOTE_DBGSYM_DIR = "/app/dbgsym"
+REMOTE_DBGSYM_DIR = "/userdata/dbgsym"
 
 _lock = threading.Lock()
 
@@ -319,6 +319,20 @@ def installed_version(host: str, pkg_name: str) -> str | None:
     return m.group(1) if m else None
 
 
+def stream_proc_output(label: str, proc: subprocess.Popen[str]) -> threading.Thread | None:
+    if proc.stdout is None:
+        return None
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            log(label, line.rstrip())
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    return reader
+
+
 def dpkg_worker(platform: str, robot_id: str, deb: Path, ddeb: Path, rc_out: list[int]) -> None:
     host = f"vita-{robot_id}-{platform}"
     label = platform.upper()
@@ -336,19 +350,12 @@ def dpkg_worker(platform: str, robot_id: str, deb: Path, ddeb: Path, rc_out: lis
             return
 
     log(label, f"remount /app rw + dpkg -i /ota/{deb.name}")
-    proc = subprocess.Popen(
+    deb_proc = subprocess.Popen(
         ["ssh", *SSH_OPTIONS, host, f"mount -o remount,rw /app && dpkg -i /ota/{deb.name}"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
-    if proc.stdout is not None:
-        for line in proc.stdout:
-            log(label, line.rstrip())
-    proc.wait()
-    if proc.returncode != 0:
-        rc_out.append(proc.returncode)
-        return
 
     log(label, f"extract /ota/{ddeb.name} -> {REMOTE_DBGSYM_DIR}")
     ddeb_proc = subprocess.Popen(
@@ -367,11 +374,16 @@ def dpkg_worker(platform: str, robot_id: str, deb: Path, ddeb: Path, rc_out: lis
         stderr=subprocess.STDOUT,
         text=True,
     )
-    if ddeb_proc.stdout is not None:
-        for line in ddeb_proc.stdout:
-            log(label, line.rstrip())
+
+    readers = [stream_proc_output(label, deb_proc), stream_proc_output(label, ddeb_proc)]
+
+    deb_proc.wait()
     ddeb_proc.wait()
-    rc_out.append(ddeb_proc.returncode)
+    for reader in readers:
+        if reader is not None:
+            reader.join()
+
+    rc_out.append(deb_proc.returncode or ddeb_proc.returncode)
 
 
 def run_parallel(*items: tuple[Any, ...]) -> None:
@@ -441,7 +453,7 @@ def main() -> None:
     if bar.tty:
         for platform, o in (("S100", s100_out), ("X5", x5_out)):
             if "msg" in o:
-                log(platform, o["msg"])
+                log(platform, str(o["msg"]))
 
     failed_scp = [p for p, o in (("s100", s100_out), ("x5", x5_out)) if o.get("rc", 1) != 0]
     if failed_scp:

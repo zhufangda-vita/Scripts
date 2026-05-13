@@ -14,7 +14,7 @@ from pathlib import Path
 SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
 PLATFORMS = ("s100", "x5")
 REMOTE_FLAMEGRAPH_DIR = "/ota/FlameGraph"
-REMOTE_DBGSYM_DIR = "/app/dbgsym"
+REMOTE_DBGSYM_DIR = "/userdata/dbgsym"
 REPO_ROOT = Path(__file__).resolve().parent
 
 _lock = threading.Lock()
@@ -210,6 +210,34 @@ def rsync_copy(src: str, dst: str) -> None:
         raise RuntimeError(f"rsync failed: {src} -> {dst}")
 
 
+def remote_symbol_setup_cmd() -> str:
+    debug_root = f"{REMOTE_DBGSYM_DIR}/usr/lib/debug"
+    build_id_dir = f"{debug_root}/.build-id"
+    build_id_cache = "$HOME/.debug/.build-id"
+
+    return (
+        f"if [ -d {shlex.quote(build_id_dir)} ]; then "
+        f"mkdir -p \"{build_id_cache}\"; "
+        f"cd {shlex.quote(build_id_dir)}; "
+        "find . -type f -print | "
+        "while IFS= read -r rel; do "
+        f"dst=\"{build_id_cache}/${{rel#./}}\"; "
+        "mkdir -p \"$(dirname \"$dst\")\"; "
+        "ln -sf \"$PWD/${rel#./}\" \"$dst\"; "
+        "done; "
+        "fi; "
+        f"if [ -d {shlex.quote(debug_root)} ]; then "
+        f"cd {shlex.quote(debug_root)}; "
+        "find . -type f ! -path './.build-id/*' -print | "
+        "while IFS= read -r rel; do "
+        f"dst={shlex.quote(REMOTE_DBGSYM_DIR)}/\"${{rel#./}}\"; "
+        "mkdir -p \"$(dirname \"$dst\")\"; "
+        "ln -sf \"$PWD/${rel#./}\" \"$dst\"; "
+        "done; "
+        "fi"
+    )
+
+
 def generate_remote_flamegraph(host: str, remote_data_path: str, remote_svg_path: str) -> None:
     remote_perf_text = f"{remote_svg_path}.perf"
     remote_folded = f"{remote_svg_path}.folded"
@@ -217,6 +245,7 @@ def generate_remote_flamegraph(host: str, remote_data_path: str, remote_svg_path
     stackcollapse = f"{REMOTE_FLAMEGRAPH_DIR}/stackcollapse-perf.pl"
     cmd = (
         "set -e; "
+        f"{remote_symbol_setup_cmd()}; "
         f"perf script --symfs {shlex.quote(REMOTE_DBGSYM_DIR)} -i {shlex.quote(remote_data_path)} > {shlex.quote(remote_perf_text)}; "
         f"{shlex.quote(stackcollapse)} {shlex.quote(remote_perf_text)} > {shlex.quote(remote_folded)}; "
         f"{shlex.quote(flamegraph)} {shlex.quote(remote_folded)} > {shlex.quote(remote_svg_path)}; "
